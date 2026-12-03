@@ -3,7 +3,9 @@ services:
     image: quay.io/prometheus/node-exporter:latest
     container_name: node-exporter
     restart: unless-stopped
-    network_mode: "host"
+    networks:
+      - ${ENVIRONMENT}_traefik_public
+      - internal
     pid: "host"
     expose:
      - 9100
@@ -26,26 +28,38 @@ services:
     expose:
       - 8080
     networks:
-      - scopemarchiver_network
+      - ${ENVIRONMENT}_traefik_public
+      - internal
 
   otel-collector:
-    # This is the only way to add the basic auth pass used for prometheus remote write
-    # the otel config
-    env_file: .secrets/prom_remote_write.env
     image: otel/opentelemetry-collector-contrib:latest
+    secrets:
+      - prom_remote_write_pass
+      - loki_write_pass
+    environment:
+      - ENVIRONMENT=${ENVIRONMENT}
+      - HOST=${HOST}
     container_name: otel-collector
     command: [
         "--config=/etc/otel-collector-config.yaml",
         ]
     restart: unless-stopped
+    ports:
+      - 55679:55679
     networks:
-      - scopemarchiver_network
+      - ${ENVIRONMENT}_traefik_public
+      - internal
+    volumes:
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
     configs:
       - source: otel-collector-config.yml
         target: /etc/otel-collector-config.yaml
     extra_hosts:
       - "host.docker.internal:host-gateway"
-
+    user: "0:0"
+    labels:
+      traefik.enable: false
+      traefik.docker.network: ${ENVIRONMENT}_traefik_public
 configs:
   otel-collector-config.yml:
     content: |
@@ -146,49 +160,96 @@ configs:
                 - source_labels: [instance]
                   regex: (.*)
                   target_label: instance
-                  replacement: ${HOST}
+                  replacement: $${HOST}
               static_configs:
                 - targets: ['127.0.0.1:8888']
-
-      processors:
-        batch:
-          timeout: 10s
-          send_batch_size: 1000
-        attributes:
-          actions:
-            - key: service.name
-              action: upsert
-              value: docker-app
-            - key: telemetry.sdk.language
-              action: delete
-        memory_limiter:
-          check_interval: 1s
-          limit_mib: 1024
-          spike_limit_mib: 64
-        resource:
-          attributes:
-            - key: deployment.environment
-              value: production
-              action: upsert
+        file_log:
+          include:
+            - /var/lib/docker/containers/6969b39d59ccdd8dca69e1efd7b9d4f87b80ea9352741c9b71534b324a3d50e6/*.log
+          start_at: end
+          include_file_path: true
+          include_file_name: false
+          operators:
+            - type: json_parser
+              timestamp:
+                parse_from: attributes.time
+                layout_type: gotime
+                layout: '2006-01-02T15:04:05.999999999Z07:00'
+            - type: move
+              from: attributes.log
+              to: body
 
       exporters:
+        debug:
         prometheusremotewrite:
           auth:
-            authenticator: basicauth/prom_remote_write
+            authenticator: basic_auth/prom_remote_write
           endpoint: "https://scopem-openem2.ethz.ch/prometheus/api/v1/write"
           timeout: 30s
+        otlphttp/loki:
+          auth:
+            authenticator: basic_auth/loki_write
+          endpoint: https://loki.sis.ethz.ch/otlp
+          timeout: 30s
 
+      processors:
+        resource:
+          attributes:
+            - key: HOST
+              value: $${env:HOST}
+              action: upsert
+            - key: deployment.environment
+              value: $${env:ENVIRONMENT}
+              action: upsert
+        attributes/docker:
+          actions:
+            - key: telemetry.sdk.language
+              action: delete
+        batch:
+          send_batch_size: 8192
+          timeout: 5s
 
-      service:
-        extensions: [basicauth/prom_remote_write]
-        pipelines:
-          metrics:
-            receivers: [prometheus]
-            processors: [memory_limiter, resource, batch]
-            exporters: [prometheusremotewrite]
+        memory_limiter:
+          check_interval: 1s
+          limit_percentage: 80
+          spike_limit_percentage: 25
 
       extensions:
-        basicauth/prom_remote_write:
+        basic_auth/prom_remote_write:
           client_auth:
             username: prom
-            password: $${env:PROM_REMOTE_WRITE_PW}
+            password: $${file:/run/secrets/prom_remote_write_pass}
+        basic_auth/loki_write:
+          client_auth:
+            username: alloy
+            password: $${file:/run/secrets/loki_write_pass}
+        zpages:
+          endpoint: :55679
+      service:
+        extensions: [basic_auth/prom_remote_write, basic_auth/loki_write, zpages]
+        pipelines:
+          # metrics:
+          #   receivers: [prometheus]
+          #   processors: [memory_limiter, resource, batch]
+          #   exporters: [prometheusremotewrite]
+          logs:
+            receivers: [file_log]
+            processors: [memory_limiter, resource, batch]
+            exporters: [otlphttp/loki]
+
+
+secrets:
+  loki_write_pass:
+    file: ./.secrets/lokipass.txt
+  prom_remote_write_pass:
+    file: ./.secrets/prom_remote_write_pass.txt
+
+
+networks:
+  internal:
+  dev_traefik_public:
+    external: true
+  prod_traefik_public:
+    external: true
+  qa_traefik_public:
+    external: true
