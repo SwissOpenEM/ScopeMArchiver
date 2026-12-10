@@ -1,22 +1,31 @@
 services:
   traefik:
-    image: "traefik:latest"
+    image: "traefik:3.8.1"
     container_name: "traefik"
     command:
-      - "--log.level=TRACE"
-      - "--api.insecure=true"
+      - "--log.level=INFO"
       - "--api.dashboard=true"
       - "--providers.docker=true"
       - "--providers.docker.exposedbydefault=false"
       - "--entrypoints.websecure.address=:443"
       - "--entrypoints.web.address=:80"
-      - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
       - "--metrics.prometheus=true"
       - "--providers.file.filename=/opt/traefik.yml"
       - "--entryPoints.web.observability.metrics=true"
+      - "--entrypoints.web.http.middlewares=crowdsec@file"
+      - "--entrypoints.websecure.http.middlewares=crowdsec@file"
+      - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
+      - "--entrypoints.websecure.http.aliasHeadersStrategy=delete"
+      - "--entrypoints.web.http.aliasHeadersStrategy=delete"
+      - "--entrypoints.traefik.http.aliasHeadersStrategy=delete"
       - "--certificatesresolvers.certresolver.acme.email=wiphilip@ethz.ch"
       - "--certificatesresolvers.certresolver.acme.storage=/acme/acme.json"
       - "--certificatesresolvers.certresolver.acme.tlschallenge=true"
+      # CrowdSec bouncer plugin (pin the version; check the plugin page for the latest)
+      - --experimental.plugins.crowdsec-bouncer-traefik-plugin.moduleName=github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin
+      - --experimental.plugins.crowdsec-bouncer-traefik-plugin.version=v1.8.2
+      - "--accesslog=true"
+      - "--accesslog.filepath=/var/log/traefik/access.log"
     ports:
       - "443:443"
       - "80:80"
@@ -25,6 +34,7 @@ services:
     volumes:
       - "/var/run/docker.sock:/var/run/docker.sock:ro"
       - acme:/acme
+      - traefik-logs:/var/log/traefik
     labels:
       traefik.enable: true
       traefik.http.routers.dashboard.rule: Host(`${HOST}`) && (PathPrefix(`/api`) || PathPrefix(`/dashboard`))
@@ -32,8 +42,6 @@ services:
       traefik.http.routers.dashboard.service: api@internal
       traefik.http.routers.dashboard.entrypoints: websecure
       traefik.http.routers.dashboard.tls.certresolver: certresolver
-      traefik.frontend.headers.passHostHeader: true
-      traefik.http.services.dashboard.loadbalancer.server.port: 8080
     networks:
       - prod_traefik_public
       - qa_traefik_public
@@ -74,6 +82,25 @@ services:
       traefik.http.middlewares.authentik.forwardauth.address: http://authentik-proxy:9000/outpost.goauthentik.io/auth/traefik
       traefik.http.middlewares.authentik.forwardauth.trustForwardHeader: true
       traefik.http.middlewares.authentik.forwardauth.authResponseHeaders: X-authentik-username,X-authentik-groups,X-authentik-entitlements,X-authentik-email,X-authentik-name,X-authentik-uid,X-authentik-jwt,X-authentik-meta-jwks,X-authentik-meta-outpost,X-authentik-meta-provider,X-authentik-meta-app,X-authentik-meta-version
+      traefik.http.middlewares.authentik.forwardauth.maxResponseBodySize: "1048576"
+
+  crowdsec:
+    image: crowdsecurity/crowdsec:latest
+    environment:
+      COLLECTIONS: "crowdsecurity/traefik crowdsecurity/http-cve crowdsecurity/base-http-scenarios crowdsecurity/appsec-virtual-patching crowdsecurity/appsec-generic-rules"
+    configs:
+      - source: crowdsec_acquis
+        target: /etc/crowdsec/acquis.yaml
+      - source: appsec
+        target: /etc/crowdsec/acquis.d/appsec.yaml
+    volumes:
+      - crowdsec-data:/var/lib/crowdsec/data
+      - crowdsec-config:/etc/crowdsec
+      - traefik-logs:/var/log/traefik:ro
+    networks:
+      - prod_traefik_public
+      - qa_traefik_public
+      - dev_traefik_public
 
 configs:
   traefik_prod.yml:
@@ -81,8 +108,8 @@ configs:
       http:
         routers:
           external-s3-router:
-            rule: "Host(`$HOST`) && PathPrefix(`/`)"
-            entryPoints:
+            rule: 'Host(`$HOST`) && ((PathRegexp(`^/(qa|prod|dev)\.landingzone/.+`) || PathRegexp(`^/(qa|prod|dev)\.archival/.+`)) || Query(`X-Amz-Signature`))'
+            entrypoints:
               - websecure
             tls: {}
             service: external-s3-storage
@@ -90,7 +117,17 @@ configs:
         serversTransports:
           forceInsecureTransport:
             insecureSkipVerify: true
-
+        middlewares:
+          crowdsec:
+            plugin:
+              crowdsec-bouncer-traefik-plugin:
+                enabled: true
+                crowdsecMode: live
+                crowdsecLapiKey: ${CROWDSEC_BOUNCER_KEY}
+                crowdsecLapiHost: crowdsec:8080
+                crowdsecLapiScheme: http
+                crowdsecAppsecEnabled: true
+                rowdsecAppsecHost: crowdsec:7422
         services:
           external-s3-storage:
             loadBalancer:
@@ -114,6 +151,19 @@ configs:
             defaultCertificate:
               certFile: /opt/certs/cert.pem
               keyFile: /opt/certs/cert.key
+  crowdsec_acquis:
+    content: |
+      filenames:
+        - /var/log/traefik/access.log
+      labels:
+        type: traefik
+  appsec:
+    content: |
+      source: appsec
+      listen_addr: 0.0.0.0:7422
+      appsec_config: crowdsecurity/virtual-patching
+      labels:
+        type: appsec
 secrets:
   authentik_token:
     file: ./.secrets/authentik_token
@@ -122,6 +172,9 @@ secrets:
 
 volumes:
   acme:
+  traefik-logs:
+  crowdsec-data:
+  crowdsec-config:
 
 networks:
   dev_traefik_public:
