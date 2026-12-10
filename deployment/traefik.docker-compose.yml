@@ -81,8 +81,8 @@ configs:
       http:
         routers:
           external-s3-router:
-            rule: "Host(`$HOST`) && PathPrefix(`/`)"
-            entryPoints:
+            rule: 'Host(`$HOST`) && ((PathRegexp(`^/(qa|prod|dev)\.landingzone/.+`) || PathRegexp(`^/(qa|prod|dev)\.archival/.+`)) || Query(`X-Amz-Signature`))'
+            entrypoints:
               - websecure
             tls: {}
             service: external-s3-storage
