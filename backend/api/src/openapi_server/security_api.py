@@ -200,16 +200,18 @@ async def get_scicat_user_info(token) -> dict:
 async def check_scicat_token(token) -> bool:
     scicat_userinfo = await get_scicat_user_info(token)
     try:
-        scicat_access_groups = scicat_userinfo["profile"]["accessGroups"]
+        scicat_oidc_claims_roles = scicat_userinfo["profile"]["oidcClaims"]["resource_access"][
+            "openem-ingestor-scopem"
+        ]["roles"]
     except KeyError as e:
-        detail = "Userinfo from SciCat does not contain the profile.accessGroups attribute"
+        detail = "Userinfo from SciCat does not contain the profile.oidcClaims.resources_access.openem-ingestor-scopem.roles attribute"
         _LOGGER.error(detail)
         raise HTTPException(status_code=401, detail=detail) from e
 
-    groups = GetSettings().SCICAT_INGESTOR_GROUPS.split(";")
+    has_valid_role = GetSettings().INGESTOR_ROLE_NAME in scicat_oidc_claims_roles
 
-    if not any(g == s or g.startswith(s + "-") for g in groups for s in scicat_access_groups):
-        detail = "SciCat user does have ingestor role"
+    if not has_valid_role:
+        detail = f"SciCat user does have role '{GetSettings().INGESTOR_ROLE_NAME}'"
         _LOGGER.error(detail)
         raise HTTPException(status_code=401, detail=detail)
     return True
